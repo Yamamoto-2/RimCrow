@@ -112,7 +112,7 @@ def _merge_manifest_with_online(manifest: dict[str, Any] | None, online: dict[st
         "short_description": online.get("short_description"),
         "description": online.get("description"),
         "preview_url": online.get("preview_url"),
-        "tags": online.get("tags") or [],
+        "tags": online.get("tags") or manifest.get("tags") or [],
         "children": online.get("children") or [],
         "screenshots": online.get("screenshots") or [],
         "time_created": int(online.get("time_created") or 0),
@@ -285,7 +285,9 @@ def _build_cache_tag_expression(tags: list[str], *, match_all: bool, exclude: bo
     for tag in tags:
         tag_expression = _combine_or(
             [
-                _field_contains_text(WorkshopOnlineCache.tags, tag),
+                # 没有在线缓存时该列为 NULL；不兜底会让“排除标签”把整行一起过滤掉。
+                _field_contains_text(fn.COALESCE(WorkshopOnlineCache.tags, ""), tag),
+                _field_contains_text(WorkshopManifest.tags, tag),
                 _field_contains_text(WorkshopManifest.game_versions, tag),
             ]
         )
@@ -320,6 +322,19 @@ def _build_cache_dlc_dependency_expression(appids: list[str]):
         for package_id in package_ids
     ]
     return _combine_or(expressions)
+
+
+def _build_displayable_manifest_expression(*, include_scenarios: bool = False):
+    """
+    判断快照条目能否作为模组展示。
+
+    有包名的条目始终可用；没有包名的条目（多为语言包）需要有标题且仍在工坊上架，
+    并默认排除剧本，避免数千个剧本混入模组搜索结果。
+    """
+    without_package = (WorkshopManifest.name != "") & (WorkshopManifest.unpublished == False)  # noqa: E712
+    if not include_scenarios:
+        without_package &= ~WorkshopManifest.tags.cast("text").contains('"Scenario"')
+    return (WorkshopManifest.package_id.is_null(False) & (WorkshopManifest.package_id != "")) | without_package
 
 
 def _build_cache_workshop_dependency_expression(workshop_id: str):
@@ -358,6 +373,7 @@ def _load_manifest_candidates_by_package_ids(normalized_package_ids: list[str]) 
             WorkshopManifest.name,
             WorkshopManifest.author,
             WorkshopManifest.game_versions,
+            WorkshopManifest.tags,
         )
         .where(fn.LOWER(WorkshopManifest.package_id).in_(normalized_package_ids))
         .dicts()
@@ -409,6 +425,7 @@ def _load_workshop_meta_map(workshop_ids: list[str]) -> dict[str, dict[str, Any]
             WorkshopManifest.name,
             WorkshopManifest.author,
             WorkshopManifest.game_versions,
+            WorkshopManifest.tags,
         )
         .where(WorkshopManifest.workshop_id.in_(normalized_ids))
         .dicts()
@@ -617,6 +634,7 @@ class WorkshopCacheDAO:
                 WorkshopManifest.name,
                 WorkshopManifest.author,
                 WorkshopManifest.game_versions,
+                WorkshopManifest.tags,
             )
             .join(
                 WorkshopOnlineCache,
@@ -624,8 +642,9 @@ class WorkshopCacheDAO:
                 on=(WorkshopManifest.workshop_id == WorkshopOnlineCache.workshop_id),
             )
             .where(
-                (WorkshopManifest.package_id.is_null(False))
-                & (WorkshopManifest.package_id != "")
+                _build_displayable_manifest_expression(
+                    include_scenarios=any(tag.lower() == "scenario" for tag in normalized_filters["required_tags"]),
+                )
             )
         )
 
@@ -748,6 +767,7 @@ class WorkshopCacheDAO:
                 WorkshopManifest.name,
                 WorkshopManifest.author,
                 WorkshopManifest.game_versions,
+                WorkshopManifest.tags,
             )
             .where(
                 (WorkshopManifest.author == author)
@@ -787,6 +807,7 @@ class WorkshopCacheDAO:
                     WorkshopManifest.name,
                     WorkshopManifest.author,
                     WorkshopManifest.game_versions,
+                    WorkshopManifest.tags,
                 )
                 .where(
                     (WorkshopManifest.author == author)
@@ -806,8 +827,7 @@ class WorkshopCacheDAO:
             )
             .where(
                 (WorkshopManifest.dependencies_mods.cast("text").contains(f'"{normalized_id}"'))
-                & (WorkshopManifest.package_id.is_null(False))
-                & (WorkshopManifest.package_id != "")
+                & _build_displayable_manifest_expression()
             )
             .dicts()
         )

@@ -3,7 +3,7 @@ import json
 import os
 from pathlib import Path
 
-from peewee import BigIntegerField, CharField, Field, FloatField, IntegerField, Model, SqliteDatabase, TextField
+from peewee import BigIntegerField, BooleanField, CharField, Field, FloatField, IntegerField, Model, SqliteDatabase, TextField
 
 from backend.settings import DATA_DIR
 from backend.utils.logger import logger
@@ -50,6 +50,9 @@ class WorkshopManifest(ExtBaseModel):
     - 这张表只保存来自 `steamDB.json` 的“静态身份与依赖关系”；
     - 文件一旦变化，可以整表重建，不需要顾虑 Steam 在线缓存是否被覆盖；
     - 规则系统、包名反查、依赖补全都应只依赖这层数据。
+
+    上游约三分之二的条目没有包名（多为语言包、旧模组和剧本），但仍有标题、标签和依赖，
+    因此 `package_id` 允许为空，不能把它当作条目是否有效的唯一依据。
     """
 
     workshop_id = CharField(primary_key=True)
@@ -58,6 +61,8 @@ class WorkshopManifest(ExtBaseModel):
     author = CharField(null=True)
     game_versions = UTF8JSONField(default=list)
     dependencies_mods = UTF8JSONField(default=dict)
+    tags = UTF8JSONField(default=list)
+    unpublished = BooleanField(default=False)
 
 
 class WorkshopOnlineCache(ExtBaseModel):
@@ -189,13 +194,21 @@ EXT_MODELS = [
     ModReplacement,
     ExtDatasetState,
 ]
+
+
 def init_ext_db():
     """初始化外部数据库连接与表结构。"""
     db_path = os.path.join(DATA_DIR, "workshop_cache.db")
     try:
         _connect_ext_db(db_path)
         ext_db.create_tables(EXT_MODELS, safe=True)
-        # 外置工坊库是可重建缓存。字段有删改时直接删库重建，
+        # 快照表可由本地文件完整重建，单独替换即可，避免连带清空在线缓存和用户生成的译文。
+        # 导入内容由 import_schema_version 触发重建。
+        if not validate_ext_schema(ext_db, [WorkshopManifest]):
+            with ext_db.atomic():
+                ext_db.drop_tables([WorkshopManifest], safe=True)
+                ext_db.create_tables([WorkshopManifest], safe=True)
+        # 其余表同样是可重建缓存。字段有删改时直接删库重建，
         # 避免旧列残留导致后续解析、排序和前端契约继续被旧结构污染。
         if not validate_ext_schema(ext_db, EXT_MODELS):
             reset_ext_db_files(db_path)
@@ -227,19 +240,19 @@ def validate_ext_schema(db, models) -> bool:
     严格检查外置库表结构是否与当前模型一致。
 
     外置库只保存可重建的工坊快照和在线缓存，因此发现旧列残留、
-    缺列或表缺失时不做补丁迁移，而是交给初始化流程删库重建。
+    缺列或表缺失时不做补丁迁移，而是交给初始化流程重建。
     """
     for model in models:
         table_name = model._meta.table_name
         try:
             db_columns = {column.name for column in db.get_columns(table_name)}
         except Exception as exc:
-            logger.info(f"外置工坊库表 {table_name} 不可读取，将重建缓存库: {exc}")
+            logger.info(f"外置工坊库表 {table_name} 不可读取，将重建缓存: {exc}")
             return False
         model_columns = {field.column_name for field in model._meta.fields.values()}
         if db_columns != model_columns:
             logger.info(
-                "外置工坊库表结构不一致，将重建缓存库: %s missing=%s extra=%s",
+                "外置工坊库表结构不一致，将重建缓存: %s missing=%s extra=%s",
                 table_name,
                 sorted(model_columns - db_columns),
                 sorted(db_columns - model_columns),

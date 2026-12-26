@@ -162,6 +162,44 @@ class TestWorkshopSearch(unittest.TestCase):
         self.assertEqual(same_author["source"], "cache_same_author")
         self.assertEqual([item["workshop_id"] for item in same_author["items"]], ["4444444444"])
 
+    def test_dependents_include_entries_without_package_id(self):
+        WorkshopManifest.insert_many(
+            [
+                {"workshop_id": "5000000001", "package_id": None, "name": "Alpha Tools 汉化", "tags": ["1.5", "Translation"], "unpublished": False},
+                {"workshop_id": "5000000002", "package_id": None, "name": "Alpha Scenario", "tags": ["Scenario"], "unpublished": False},
+                {"workshop_id": "5000000003", "package_id": None, "name": "Alpha Removed", "tags": ["Mod"], "unpublished": True},
+                {"workshop_id": "5000000004", "package_id": None, "name": "", "tags": ["Mod"], "unpublished": False},
+            ]
+        ).execute()
+        WorkshopManifest.update(dependencies_mods={"1111111111": "Alpha Tools"}).where(
+            WorkshopManifest.workshop_id.startswith("500000000")
+        ).execute()
+
+        dependents = ExtDAO.search_workshop_dependents("1111111111")
+        detail = ExtDAO.get_workshop_detail_extended("1111111111")
+
+        self.assertEqual([item["workshop_id"] for item in dependents["items"]], ["5000000001"])
+        self.assertEqual(dependents["items"][0]["title"], "Alpha Tools 汉化")
+        self.assertEqual(dependents["items"][0]["tags"], ["1.5", "Translation"])
+        self.assertEqual([item["workshop_id"] for item in detail["dependents_mods"]], ["5000000001"])
+
+    def test_cache_search_uses_manifest_tags_without_online_cache(self):
+        WorkshopManifest.insert_many(
+            [
+                {"workshop_id": "5000000001", "package_id": None, "name": "Gamma 汉化", "tags": ["Translation"]},
+                {"workshop_id": "5000000002", "package_id": None, "name": "Gamma Scenario", "tags": ["Scenario"]},
+                {"workshop_id": "5000000003", "package_id": "gamma.mod", "name": "Gamma", "tags": ["Mod"]},
+            ]
+        ).execute()
+
+        def search(**filters):
+            return sorted(item["workshop_id"] for item in ExtDAO.search_workshop("gamma", filters=filters)["items"])
+
+        self.assertEqual(search(), ["5000000001", "5000000003"])
+        self.assertEqual(search(required_tags=["Translation"]), ["5000000001"])
+        self.assertEqual(search(excluded_tags=["Translation"]), ["5000000003"])
+        self.assertEqual(search(required_tags=["Scenario"]), ["5000000002"])
+
     def test_install_sources_fall_back_to_cached_git_catalog_when_workshop_missing(self):
         git_sources = {
             "git.only": [

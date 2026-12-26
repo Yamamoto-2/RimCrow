@@ -1,4 +1,5 @@
 # backend/managers/mgr_workshop_db.py
+import re
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -19,12 +20,21 @@ from backend.utils.logger import logger
 from backend.utils.tools import current_ms
 from backend.utils.json_io import read_json_dataset
 
+_GAME_VERSION_TAG = re.compile(r"\d+\.\d+")
+
+
+def _extract_tag_names(raw_tags: Any) -> list[str]:
+    """上游标签为 `{"tag": ..., "display_name": ...}` 列表，字段缺失时返回空列表。"""
+    if not isinstance(raw_tags, list): return []
+    names = [str(item.get("tag") or "").strip() if isinstance(item, dict) else str(item or "").strip() for item in raw_tags]
+    return list(dict.fromkeys(name for name in names if name))
+
 
 class WorkshopDBManager:
     # 这里显式记录导入器版本。
     # 当“文件 -> 表字段”的映射规则发生变化时，递增版本号即可强制重建，
     # 避免继续复用旧的导入结果。
-    WORKSHOP_DB_IMPORT_SCHEMA_VERSION = 2
+    WORKSHOP_DB_IMPORT_SCHEMA_VERSION = 3
     INSTEAD_DB_IMPORT_SCHEMA_VERSION = 2
 
     def __init__(self):
@@ -140,9 +150,13 @@ class WorkshopDBManager:
                     raise ValueError("工坊数据库的依赖或游戏版本字段无效")
                 if wid == RIMWORLD_STEAM_APP_ID_STR:
                     continue
+                tags = _extract_tag_names(info.get("tags"))
                 rows.append({
                     "workshop_id": wid, "package_id": str(info.get("packageId") or "").lower() or None,
-                    "name": info.get("name", ""), "author": info.get("authors", ""), "game_versions": versions,
+                    # 没有包名的条目通常也缺 name / gameVersions，用工坊标题和版本标签兜底。
+                    "name": info.get("name") or info.get("steamName") or "", "author": info.get("authors", ""),
+                    "game_versions": versions or [tag for tag in tags if _GAME_VERSION_TAG.fullmatch(tag)],
+                    "tags": tags, "unpublished": bool(info.get("unpublished")),
                     "dependencies_mods": {dep_id: dep_info[0] if isinstance(dep_info, list) and dep_info else "Unknown"
                                           for dep_id, dep_info in dependencies.items()},
                 })
